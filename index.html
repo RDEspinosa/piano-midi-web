@@ -21,7 +21,7 @@ canvas{flex:1;min-height:0;width:100%;touch-action:none;display:block}
 </head>
 <body>
 <header>
-  <label class="btn" for="file">Cargar .mid</label><input type="file" id="file" accept=".mid,.midi,audio/midi,audio/x-midi">
+  <label class="btn" for="file">Cargar .mid</label><input type="file" id="file" accept=".mid,.midi,audio/midi,audio/x-midi,application/octet-stream">
   <button id="play">Tocar</button>
   <button id="restart">Reiniciar</button>
   <button id="wait" class="on">Modo espera</button>
@@ -36,7 +36,6 @@ canvas{flex:1;min-height:0;width:100%;touch-action:none;display:block}
 <canvas id="cv"></canvas>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tone/midi@2.0.28/build/Midi.js"></script>
 <script>
 const $=id=>document.getElementById(id), cv=$('cv'), g=cv.getContext('2d');
 const NAMES=['Do','Do#','Re','Re#','Mi','Fa','Fa#','Sol','Sol#','La','La#','Si'];
@@ -84,11 +83,52 @@ function reset(t){
   ci=chords.findIndex(c=>c.t>=t); if(ci<0) ci=chords.length;
   ai=notes.findIndex(n=>n.t>=t); if(ai<0) ai=notes.length;
 }
+/* ---------- Lector MIDI propio (sin librerías) ---------- */
+function parseMidi(buf){
+  const d=new Uint8Array(buf);
+  let p=0;
+  const u8=()=>d[p++], num=k=>{let v=0;while(k--)v=v*256+u8();return v;};
+  const vlq=()=>{let v=0,b;do{b=u8();v=v*128+(b&127);}while(b&128);return v;};
+  const id=()=>String.fromCharCode(u8(),u8(),u8(),u8());
+  // algunos archivos traen una cabecera RIFF antes de MThd
+  while(p<d.length-4&&!(d[p]===77&&d[p+1]===84&&d[p+2]===104&&d[p+3]===100)) p++;
+  if(id()!=='MThd') throw new Error('no es un archivo MIDI');
+  const hl=num(4); num(2); const count=num(2), div=num(2); p+=hl-6;
+  const tracks={}, tempos=[];
+  for(let i=0;i<count&&p+8<=d.length;){
+    const type=id(), len=num(4), end=Math.min(d.length,p+len);
+    if(type!=='MTrk'){ p=end; continue; }
+    let tick=0, status=0; const open={};
+    while(p<end){
+      tick+=vlq();
+      if(d[p]&128) status=u8();
+      if(status===255){ const t=u8(), l=vlq(); if(t===81) tempos.push({tick,us:num(3)}); else p+=l; continue; }
+      if(status===240||status===247){ const l=vlq(); p+=l; continue; }
+      const cmd=status&240, ch=status&15, a=u8(), b=(cmd===192||cmd===208)?0:u8();
+      const k=ch*128+a;
+      if(cmd===144&&b) (open[k]=open[k]||[]).push(tick);
+      else if((cmd===128||cmd===144)&&open[k]&&open[k].length){
+        const key=i+'-'+ch;
+        (tracks[key]=tracks[key]||{channel:ch,notes:[]}).notes.push({midi:a,on:open[k].shift(),off:tick});
+      }
+    }
+    p=end; i++;
+  }
+  tempos.sort((a,b)=>a.tick-b.tick);
+  const seconds=tick=>{
+    if(div&32768) return tick/((256-(div>>8))*(div&255));
+    let s=0, last=0, us=500000;
+    for(const t of tempos){ if(t.tick>=tick) break; s+=(t.tick-last)*us; last=t.tick; us=t.us; }
+    return (s+(tick-last)*us)/div/1e6;
+  };
+  const out=Object.values(tracks);
+  out.forEach(t=>t.notes.forEach(n=>{n.time=seconds(n.on); n.duration=seconds(n.off)-n.time;}));
+  return {tracks:out};
+}
 $('file').onchange=async e=>{
   const f=e.target.files[0]; if(!f) return;
   try{
-    const M=window.Midi.Midi||window.Midi;
-    const midi=new M(await f.arrayBuffer());
+    const midi=parseMidi(await f.arrayBuffer());
     const tr=midi.tracks.filter(t=>t.notes.length&&t.channel!==9);
     const avg=t=>t.notes.reduce((s,n)=>s+n.midi,0)/t.notes.length;
     const list=tr.flatMap(t=>{
@@ -100,7 +140,7 @@ $('file').onchange=async e=>{
     }).filter(n=>n.n>=21&&n.n<=108);
     if(!list.length) throw 0;
     load(list); say(f.name+' cargado: '+list.length+' notas. Pulsa Tocar.');
-  }catch(err){ say('No se pudo leer el archivo. Elige un .mid con notas de piano (y revisa tu conexión).'); }
+  }catch(err){ say('No se pudo leer el archivo: '+(err.message||'no tiene notas de piano.')); }
   e.target.value='';
 };
 
@@ -114,6 +154,7 @@ const noteOff=n=>held.delete(n);
 
 let midiAccess=null;
 async function connectMIDI(){
+  if(!window.isSecureContext) return say('El USB necesita abrir la app desde una dirección https://');
   if(!navigator.requestMIDIAccess) return say('Este navegador no admite MIDI USB. Usa Chrome en Android o el micrófono.');
   try{
     midiAccess=midiAccess||await navigator.requestMIDIAccess();
@@ -134,6 +175,7 @@ async function connectMIDI(){
 /* ---------- Micrófono ---------- */
 let mic=null;
 async function toggleMic(){
+  if(!window.isSecureContext) return say('El micrófono necesita abrir la app desde una dirección https://');
   if(mic){ mic.stream.getTracks().forEach(t=>t.stop()); mic.ctx.close(); mic=null; $('mic').classList.remove('on'); return say('Micrófono apagado.'); }
   try{
     const ctx=new (window.AudioContext||window.webkitAudioContext)(); ctx.resume();
